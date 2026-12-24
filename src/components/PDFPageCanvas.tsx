@@ -1,0 +1,813 @@
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Move, Pencil, Trash2 } from 'lucide-react';
+import type { LoadedPDF } from '../lib/pdfEngine';
+import { drawStrokeOnCanvas, isPointNearStroke } from '../lib/stroke';
+import {
+  FONT_FAMILY_CSS,
+  makeId,
+  type Annotation,
+  type InkSettings,
+  type SignatureAnnotation,
+  type StrokeAnnotation,
+  type StrokePoint,
+  type TextAnnotation,
+  type ToolType,
+} from '../types';
+
+const A4_WIDTH_PT = 595.28;
+
+interface PDFPageCanvasProps {
+  pdf: LoadedPDF;
+  pageIndex: number;
+  zoom: number;
+  baseWidth: number;
+  activeTool: ToolType;
+  inkSettings: InkSettings;
+  annotations: Annotation[];
+  selectedId: string | null;
+  onSelectAnnotation: (id: string | null, pageIndex: number) => void;
+  onAddAnnotation: (pageIndex: number, ann: Annotation) => void;
+  onUpdateAnnotation: (pageIndex: number, id: string, patch: Partial<Annotation>, recordHistory?: boolean) => void;
+  onDeleteAnnotation: (pageIndex: number, id: string) => void;
+  onEraseStrokeIds: (pageIndex: number, ids: string[]) => void;
+  onBecomeVisible?: (pageIndex: number) => void;
+}
+
+export function PDFPageCanvas({
+  pdf,
+  pageIndex,
+  zoom,
+  baseWidth,
+  activeTool,
+  inkSettings,
+  annotations,
+  selectedId,
+  onSelectAnnotation,
+  onAddAnnotation,
+  onUpdateAnnotation,
+  onDeleteAnnotation,
+  onEraseStrokeIds,
+  onBecomeVisible,
+}: PDFPageCanvasProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const pdfCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const inkCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const liveCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const renderTaskRef = useRef<{ cancel: () => void } | null>(null);
+
+  const [aspectRatio, setAspectRatio] = useState(A4_WIDTH_PT / 841.89);
+  const [editingTextId, setEditingTextId] = useState<string | null>(null);
+
+  const liveStrokeRef = useRef<StrokeAnnotation | null>(null);
+  const erasedDuringDragRef = useRef<Set<string>>(new Set());
+  const isDrawingRef = useRef(false);
+  const isErasingRef = useRef(false);
+  const didDragMoveRef = useRef(false);
+  const [isDraggingBox, setIsDraggingBox] = useState(false);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const dragStateRef = useRef<{
+    id: string;
+    mode: 'move' | 'resize-w' | 'resize-sig';
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+    origW: number;
+    origH: number;
+    lastX: number;
+    lastY: number;
+    lastW: number;
+    lastH: number;
+  } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+    };
+  }, []);
+
+  const displayWidth = Math.max(240, Math.round(baseWidth * zoom));
+  const displayHeight = Math.round(displayWidth / aspectRatio);
+
+  // Track page visibility for page stepper indicator
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || !onBecomeVisible) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting && entry.intersectionRatio >= 0.45) {
+            onBecomeVisible(pageIndex);
+          }
+        }
+      },
+      { threshold: [0.45] },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [pageIndex, onBecomeVisible]);
+
+  // Render underlying PDF page to crisp DPR canvas
+  useEffect(() => {
+    let cancelled = false;
+
+    async function renderPage() {
+      const page = await pdf.getPage(pageIndex + 1);
+      if (cancelled) return;
+
+      const naturalVp = page.getViewport({ scale: 1 });
+      const ratio = naturalVp.width / naturalVp.height;
+      setAspectRatio((prev) => (Math.abs(prev - ratio) > 0.002 ? ratio : prev));
+
+      const canvas = pdfCanvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+      const scale = (displayWidth / naturalVp.width) * dpr;
+      const viewport = page.getViewport({ scale });
+
+      canvas.width = Math.floor(viewport.width);
+      canvas.height = Math.floor(viewport.height);
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      if (renderTaskRef.current) {
+        try {
+          renderTaskRef.current.cancel();
+        } catch {
+          // ignore
+        }
+      }
+
+      const task = page.render({
+        canvas,
+        canvasContext: ctx,
+        viewport,
+      });
+      renderTaskRef.current = task;
+
+      try {
+        await task.promise;
+      } catch (err) {
+        const msg = err instanceof Error ? err.name : '';
+        if (msg !== 'RenderingCancelledException') {
+          // silently ignore cancellation errors
+        }
+      }
+    }
+
+    renderPage();
+    return () => {
+      cancelled = true;
+      if (renderTaskRef.current) {
+        try {
+          renderTaskRef.current.cancel();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [pdf, pageIndex, displayWidth]);
+
+  // Render committed ink strokes & highlighters onto crisp overlay canvas
+  useLayoutEffect(() => {
+    const canvas = inkCanvasRef.current;
+    const liveCanvas = liveCanvasRef.current;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    const w = Math.floor(displayWidth * dpr);
+    const h = Math.floor(displayHeight * dpr);
+
+    if (liveCanvas && (liveCanvas.width !== w || liveCanvas.height !== h)) {
+      liveCanvas.width = w;
+      liveCanvas.height = h;
+    }
+
+    if (!canvas) return;
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, w, h);
+
+    // Highlighters first so ink stays razor sharp on top
+    for (const ann of annotations) {
+      if (ann.type === 'stroke' && ann.tool === 'highlighter') {
+        drawStrokeOnCanvas(ctx, ann, w, h);
+      }
+    }
+    for (const ann of annotations) {
+      if (ann.type === 'stroke' && ann.tool === 'pen') {
+        drawStrokeOnCanvas(ctx, ann, w, h);
+      }
+    }
+  }, [annotations, displayWidth, displayHeight]);
+
+  // Synchronous zero-latency redraw of only the active in-progress stroke
+  const paintLiveStroke = (stroke: StrokeAnnotation | null) => {
+    const canvas = liveCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (stroke) {
+      drawStrokeOnCanvas(ctx, stroke, canvas.width, canvas.height);
+    }
+  };
+
+  // Clear inline text editing when deselected or tool changes
+  useEffect(() => {
+    if (selectedId === null || !annotations.some((a) => a.id === selectedId)) {
+      setEditingTextId(null);
+    }
+  }, [selectedId, annotations]);
+
+  const toNormalized = (clientX: number, clientY: number) => {
+    const rect = containerRef.current!.getBoundingClientRect();
+    const x = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const y = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+    return { x, y, rect };
+  };
+
+  const handleSurfacePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    // Only act on primary button for mouse
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+    // Palm rejection when stylusOnly is active
+    if (
+      inkSettings.stylusOnly &&
+      (activeTool === 'pen' || activeTool === 'highlighter' || activeTool === 'eraser') &&
+      e.pointerType === 'touch'
+    ) {
+      return;
+    }
+
+    if (activeTool === 'pan') return;
+
+    const target = e.target as HTMLElement;
+    if (target.closest('[data-annotation-ui="true"]')) return;
+
+    const { x, y } = toNormalized(e.clientX, e.clientY);
+
+    if (activeTool === 'select') {
+      onSelectAnnotation(null, pageIndex);
+      setEditingTextId(null);
+      return;
+    }
+
+    if (activeTool === 'text') {
+      e.preventDefault();
+      const newText: TextAnnotation = {
+        id: makeId('txt'),
+        type: 'text',
+        x: Math.min(0.82, x),
+        y: Math.min(0.92, y),
+        width: 0.34,
+        text: '',
+        color: inkSettings.textColor,
+        fontSize: inkSettings.textSize,
+        fontFamily: inkSettings.textFont,
+        bold: inkSettings.textBold,
+        italic: inkSettings.textItalic,
+        backgroundFill: inkSettings.textBackgroundFill,
+      };
+      onAddAnnotation(pageIndex, newText);
+      onSelectAnnotation(newText.id, pageIndex);
+      setEditingTextId(newText.id);
+      return;
+    }
+
+    if (activeTool === 'pen' || activeTool === 'highlighter') {
+      e.preventDefault();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      isDrawingRef.current = true;
+      onSelectAnnotation(null, pageIndex);
+      setEditingTextId(null);
+
+      const pressure = e.pointerType === 'pen' && e.pressure > 0 ? e.pressure : 0.5;
+      const strokeWidthNorm =
+        activeTool === 'highlighter'
+          ? inkSettings.highlighterSize / A4_WIDTH_PT
+          : inkSettings.penSize / A4_WIDTH_PT;
+
+      const stroke: StrokeAnnotation = {
+        id: makeId('str'),
+        type: 'stroke',
+        tool: activeTool,
+        color: activeTool === 'highlighter' ? inkSettings.highlighterColor : inkSettings.penColor,
+        width: strokeWidthNorm,
+        opacity: activeTool === 'highlighter' ? 0.36 : 1,
+        points: [{ x, y, pressure }],
+      };
+      liveStrokeRef.current = stroke;
+      paintLiveStroke(stroke);
+      return;
+    }
+
+    if (activeTool === 'eraser') {
+      e.preventDefault();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      isErasingRef.current = true;
+      erasedDuringDragRef.current = new Set();
+      tryEraseAt(x, y);
+    }
+  };
+
+  const tryEraseAt = (nx: number, ny: number) => {
+    const hits: string[] = [];
+    for (const ann of annotations) {
+      if (ann.type !== 'stroke') continue;
+      if (erasedDuringDragRef.current.has(ann.id)) continue;
+      if (isPointNearStroke(ann, nx, ny, displayWidth, displayHeight, 14)) {
+        erasedDuringDragRef.current.add(ann.id);
+        hits.push(ann.id);
+      }
+    }
+    if (hits.length > 0) {
+      onEraseStrokeIds(pageIndex, hits);
+    }
+  };
+
+  const handleSurfacePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (dragStateRef.current) {
+      e.preventDefault();
+      const d = dragStateRef.current;
+      const rect = containerRef.current!.getBoundingClientRect();
+      const dx = (e.clientX - d.startX) / rect.width;
+      const dy = (e.clientY - d.startY) / rect.height;
+
+      if (d.mode === 'move') {
+        const nextX = Math.max(0, Math.min(0.95, d.origX + dx));
+        const nextY = Math.max(0, Math.min(0.96, d.origY + dy));
+        onUpdateAnnotation(pageIndex, d.id, { x: nextX, y: nextY }, false);
+      } else if (d.mode === 'resize-w') {
+        const nextW = Math.max(0.12, Math.min(0.98 - d.origX, d.origW + dx));
+        onUpdateAnnotation(pageIndex, d.id, { width: nextW }, false);
+      } else if (d.mode === 'resize-sig') {
+        const ratio = d.origW / Math.max(0.01, d.origH);
+        const nextW = Math.max(0.08, Math.min(0.75, d.origW + dx));
+        const nextH = nextW / ratio;
+        onUpdateAnnotation(pageIndex, d.id, { width: nextW, height: nextH }, false);
+      }
+      return;
+    }
+
+    if (isDrawingRef.current && liveStrokeRef.current) {
+      e.preventDefault();
+      const events = (e.nativeEvent as PointerEvent).getCoalescedEvents?.();
+      const list = events && events.length > 0 ? events : [e.nativeEvent];
+      const nextPoints: StrokePoint[] = liveStrokeRef.current.points;
+      const rect = containerRef.current!.getBoundingClientRect();
+
+      for (const ev of list) {
+        const x = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+        const y = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+        const pressure = ev.pointerType === 'pen' && ev.pressure > 0 ? ev.pressure : 0.5;
+        const last = nextPoints[nextPoints.length - 1];
+        // Sample cleanly in actual screen pixels so tiny curves stay smooth
+        if (!last || Math.hypot((x - last.x) * rect.width, (y - last.y) * rect.height) >= 1.2) {
+          nextPoints.push({ x, y, pressure });
+        }
+      }
+      paintLiveStroke(liveStrokeRef.current);
+      return;
+    }
+
+    if (isErasingRef.current) {
+      e.preventDefault();
+      const { x, y } = toNormalized(e.clientX, e.clientY);
+      tryEraseAt(x, y);
+    }
+  };
+
+  const handleSurfacePointerUp = () => {
+    if (dragStateRef.current) {
+      dragStateRef.current = null;
+      return;
+    }
+
+    if (isDrawingRef.current) {
+      isDrawingRef.current = false;
+      const finished = liveStrokeRef.current;
+      liveStrokeRef.current = null;
+      paintLiveStroke(null);
+      if (finished && finished.points.length > 0) {
+        onAddAnnotation(pageIndex, {
+          ...finished,
+          points: [...finished.points],
+        });
+      }
+      return;
+    }
+
+    if (isErasingRef.current) {
+      isErasingRef.current = false;
+      erasedDuringDragRef.current = new Set();
+    }
+  };
+
+  const startDrag = (
+    e: React.PointerEvent,
+    id: string,
+    mode: 'move' | 'resize-w' | 'resize-sig',
+    origX: number,
+    origY: number,
+    origW: number,
+    origH = 0,
+  ) => {
+    e.stopPropagation();
+    e.preventDefault();
+    dragCleanupRef.current?.();
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    didDragMoveRef.current = false;
+
+    dragStateRef.current = {
+      id,
+      mode,
+      startX,
+      startY,
+      origX,
+      origY,
+      origW,
+      origH,
+      lastX: origX,
+      lastY: origY,
+      lastW: origW,
+      lastH: origH,
+    };
+    setIsDraggingBox(true);
+
+    const handleMove = (ev: PointerEvent) => {
+      const d = dragStateRef.current;
+      const el = containerRef.current;
+      if (!d || !el) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+
+      if (Math.hypot(ev.clientX - d.startX, ev.clientY - d.startY) > 4) {
+        didDragMoveRef.current = true;
+      }
+
+      const rect = el.getBoundingClientRect();
+      const dx = (ev.clientX - d.startX) / rect.width;
+      const dy = (ev.clientY - d.startY) / rect.height;
+
+      if (d.mode === 'move') {
+        const nextX = Math.max(0, Math.min(0.92, d.origX + dx));
+        const nextY = Math.max(0, Math.min(0.95, d.origY + dy));
+        d.lastX = nextX;
+        d.lastY = nextY;
+        onUpdateAnnotation(pageIndex, d.id, { x: nextX, y: nextY }, false);
+      } else if (d.mode === 'resize-w') {
+        const nextW = Math.max(0.14, Math.min(0.98 - d.origX, d.origW + dx));
+        d.lastW = nextW;
+        onUpdateAnnotation(pageIndex, d.id, { width: nextW }, false);
+      } else if (d.mode === 'resize-sig') {
+        const ratio = d.origW / Math.max(0.01, d.origH);
+        const nextW = Math.max(0.08, Math.min(0.8, d.origW + dx));
+        const nextH = nextW / ratio;
+        d.lastW = nextW;
+        d.lastH = nextH;
+        onUpdateAnnotation(pageIndex, d.id, { width: nextW, height: nextH }, false);
+      }
+    };
+
+    const handleUp = () => {
+      const d = dragStateRef.current;
+      dragStateRef.current = null;
+      setIsDraggingBox(false);
+      cleanup();
+
+      if (d && didDragMoveRef.current) {
+        if (d.mode === 'move') {
+          onUpdateAnnotation(pageIndex, d.id, { x: d.lastX, y: d.lastY }, true);
+        } else if (d.mode === 'resize-w') {
+          onUpdateAnnotation(pageIndex, d.id, { width: d.lastW }, true);
+        } else if (d.mode === 'resize-sig') {
+          onUpdateAnnotation(pageIndex, d.id, { width: d.lastW, height: d.lastH }, true);
+        }
+      }
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', handleUp);
+      window.removeEventListener('pointercancel', handleUp);
+      dragCleanupRef.current = null;
+    };
+
+    dragCleanupRef.current = cleanup;
+    window.addEventListener('pointermove', handleMove, { passive: false });
+    window.addEventListener('pointerup', handleUp);
+    window.addEventListener('pointercancel', handleUp);
+  };
+
+  const textAnnotations = annotations.filter((a): a is TextAnnotation => a.type === 'text');
+  const signatureAnnotations = annotations.filter(
+    (a): a is SignatureAnnotation => a.type === 'signature',
+  );
+
+  const cursorClass =
+    activeTool === 'pen' || activeTool === 'highlighter'
+      ? 'cursor-crosshair'
+      : activeTool === 'text'
+        ? 'cursor-text'
+        : activeTool === 'eraser'
+          ? 'cursor-cell'
+          : activeTool === 'pan'
+            ? 'cursor-grab active:cursor-grabbing'
+            : 'cursor-default';
+
+  const shouldLockTouch =
+    activeTool === 'pen' || activeTool === 'highlighter' || activeTool === 'eraser';
+
+  return (
+    <div
+      ref={containerRef}
+      data-page-index={pageIndex}
+      onPointerDown={handleSurfacePointerDown}
+      onPointerMove={handleSurfacePointerMove}
+      onPointerUp={handleSurfacePointerUp}
+      onPointerCancel={handleSurfacePointerUp}
+      style={{ width: displayWidth, height: displayHeight }}
+      className={`relative mx-auto bg-white shadow-[0_2px_18px_rgba(15,23,42,0.09)] ring-1 ring-slate-200/80 select-none ${cursorClass} ${
+        (shouldLockTouch && !inkSettings.stylusOnly) || isDraggingBox ? 'touch-none' : ''
+      }`}
+    >
+      {/* Underlying PDF page canvas */}
+      <canvas
+        ref={pdfCanvasRef}
+        className="block w-full h-full pointer-events-none"
+      />
+
+      {/* Committed ink & highlighter canvas */}
+      <canvas
+        ref={inkCanvasRef}
+        className="absolute inset-0 w-full h-full pointer-events-none"
+      />
+
+      {/* Live zero-latency stroke canvas */}
+      <canvas
+        ref={liveCanvasRef}
+        className="absolute inset-0 w-full h-full pointer-events-none"
+      />
+
+      {/* Signatures layer */}
+      {signatureAnnotations.map((sig) => {
+        const isSelected = selectedId === sig.id;
+        return (
+          <div
+            key={sig.id}
+            data-annotation-ui="true"
+            style={{
+              left: `${sig.x * 100}%`,
+              top: `${sig.y * 100}%`,
+              width: `${sig.width * 100}%`,
+              height: `${sig.height * 100}%`,
+            }}
+            onPointerDown={(e) => {
+              if (activeTool === 'pen' || activeTool === 'highlighter') return;
+              e.stopPropagation();
+              onSelectAnnotation(sig.id, pageIndex);
+              if (activeTool === 'select' || isSelected) {
+                startDrag(e, sig.id, 'move', sig.x, sig.y, sig.width, sig.height);
+              }
+            }}
+            className={`absolute group touch-none ${
+              activeTool === 'pen' || activeTool === 'highlighter'
+                ? 'pointer-events-none'
+                : 'cursor-move'
+            } ${isSelected ? 'ring-1.5 ring-blue-600 rounded-xs bg-blue-50/10 z-20' : 'hover:ring-1 hover:ring-slate-300 z-10'}`}
+          >
+            <img
+              src={sig.dataUrl}
+              alt="Firma"
+              draggable={false}
+              className="w-full h-full object-contain pointer-events-none"
+            />
+            {isSelected && (
+              <>
+                <button
+                  type="button"
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    e.preventDefault();
+                  }}
+                  onClick={() => onDeleteAnnotation(pageIndex, sig.id)}
+                  className="absolute -top-10 right-0 h-8 px-2.5 rounded-lg bg-slate-900 text-white text-xs inline-flex items-center gap-1 shadow-md hover:bg-red-600 transition-colors touch-none"
+                  aria-label="Elimina firma"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+                <div
+                  onPointerDown={(e) =>
+                    startDrag(e, sig.id, 'resize-sig', sig.x, sig.y, sig.width, sig.height)
+                  }
+                  className="absolute -right-4 -bottom-4 w-8 h-8 flex items-center justify-center cursor-nwse-resize touch-none"
+                  title="Ridimensiona firma"
+                >
+                  <span className="w-4 h-4 rounded-full bg-blue-700 border-2 border-white shadow" />
+                </div>
+              </>
+            )}
+          </div>
+        );
+      })}
+
+      {/* Keyboard text boxes layer */}
+      {textAnnotations.map((txt) => {
+        const isSelected = selectedId === txt.id;
+        const isEditing = editingTextId === txt.id;
+        const unit = displayWidth / A4_WIDTH_PT;
+        const fontSizePx = txt.fontSize * unit;
+        const padX = 6 * unit;
+        const padY = 4 * unit;
+        const toolbarBelow = txt.y < 0.08;
+
+        return (
+          <div
+            key={txt.id}
+            data-annotation-ui="true"
+            style={{
+              left: `${txt.x * 100}%`,
+              top: `${txt.y * 100}%`,
+              width: `${txt.width * 100}%`,
+            }}
+            onPointerDown={(e) => {
+              if (activeTool === 'pen' || activeTool === 'highlighter') return;
+              e.stopPropagation();
+              if (!isSelected) {
+                onSelectAnnotation(txt.id, pageIndex);
+              }
+            }}
+            className={`absolute ${
+              activeTool === 'pen' || activeTool === 'highlighter'
+                ? 'pointer-events-none'
+                : isSelected
+                  ? 'z-20'
+                  : 'z-10'
+            }`}
+          >
+            <div
+              style={{
+                backgroundColor: txt.backgroundFill ? 'rgba(255,255,255,0.94)' : 'transparent',
+              }}
+              className={`relative rounded-xs transition-shadow ${
+                isSelected
+                  ? 'ring-1.5 ring-blue-600'
+                  : 'hover:ring-1 hover:ring-blue-300/80'
+              }`}
+            >
+              {isSelected && (
+                <div
+                  className={`absolute left-0 flex items-center gap-1 whitespace-nowrap z-30 ${
+                    toolbarBelow ? 'top-full mt-2' : '-top-10'
+                  }`}
+                >
+                  <div
+                    role="button"
+                    aria-label="Sposta riquadro testo"
+                    onPointerDown={(e) =>
+                      startDrag(e, txt.id, 'move', txt.x, txt.y, txt.width)
+                    }
+                    className="h-8 px-2.5 rounded-lg bg-slate-900 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-grab active:cursor-grabbing shadow-md touch-none select-none"
+                    title="Trascina per spostare"
+                  >
+                    <Move className="w-3.5 h-3.5 shrink-0" />
+                    <span>Sposta</span>
+                  </div>
+
+                  {!isEditing && (
+                    <button
+                      type="button"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        e.preventDefault();
+                      }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setEditingTextId(txt.id);
+                      }}
+                      className="h-8 px-2.5 rounded-lg bg-white border border-slate-300 text-slate-800 hover:bg-slate-50 text-xs font-medium inline-flex items-center gap-1 shadow-md touch-none"
+                      aria-label="Modifica testo"
+                    >
+                      <Pencil className="w-3 h-3 shrink-0" />
+                      <span>Modifica</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      e.preventDefault();
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onDeleteAnnotation(pageIndex, txt.id);
+                    }}
+                    className="h-8 w-8 rounded-lg bg-slate-900 text-white hover:bg-red-600 transition-colors shadow-md inline-flex items-center justify-center touch-none"
+                    aria-label="Elimina testo"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {isEditing ? (
+                <textarea
+                  autoFocus
+                  value={txt.text}
+                  placeholder="Scrivi qui..."
+                  onChange={(e) =>
+                    onUpdateAnnotation(pageIndex, txt.id, { text: e.target.value }, false)
+                  }
+                  onBlur={() => {
+                    // Don't delete or collapse while actively dragging the box handle
+                    if (dragStateRef.current?.id === txt.id) return;
+                    if (!txt.text.trim()) {
+                      onDeleteAnnotation(pageIndex, txt.id);
+                    }
+                    setEditingTextId(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.currentTarget.blur();
+                    }
+                  }}
+                  rows={Math.max(1, txt.text.split('\n').length)}
+                  style={{
+                    fontFamily: FONT_FAMILY_CSS[txt.fontFamily],
+                    fontSize: `${fontSizePx}px`,
+                    lineHeight: 1.32,
+                    padding: `${padY}px ${padX}px`,
+                    color: txt.color,
+                    fontWeight: txt.bold ? 700 : 400,
+                    fontStyle: txt.italic ? 'italic' : 'normal',
+                  }}
+                  className="block w-full bg-transparent resize-none outline-none overflow-hidden placeholder:text-slate-400"
+                />
+              ) : (
+                <div
+                  onDoubleClick={() => {
+                    onSelectAnnotation(txt.id, pageIndex);
+                    setEditingTextId(txt.id);
+                  }}
+                  onClick={() => {
+                    if (didDragMoveRef.current) {
+                      didDragMoveRef.current = false;
+                      return;
+                    }
+                    if (activeTool === 'text') {
+                      onSelectAnnotation(txt.id, pageIndex);
+                      setEditingTextId(txt.id);
+                    }
+                  }}
+                  onPointerDown={(e) => {
+                    if (activeTool === 'select' || (isSelected && activeTool !== 'text')) {
+                      startDrag(e, txt.id, 'move', txt.x, txt.y, txt.width);
+                    }
+                  }}
+                  style={{
+                    fontFamily: FONT_FAMILY_CSS[txt.fontFamily],
+                    fontSize: `${fontSizePx}px`,
+                    lineHeight: 1.32,
+                    padding: `${padY}px ${padX}px`,
+                    color: txt.color,
+                    fontWeight: txt.bold ? 700 : 400,
+                    fontStyle: txt.italic ? 'italic' : 'normal',
+                  }}
+                  className={`whitespace-pre-wrap break-words min-h-[1.4em] ${
+                    activeTool === 'select' || isSelected
+                      ? 'cursor-grab active:cursor-grabbing touch-none'
+                      : 'cursor-text'
+                  }`}
+                >
+                  {txt.text || <span className="text-slate-400">Scrivi qui...</span>}
+                </div>
+              )}
+
+              {isSelected && (
+                <div
+                  onPointerDown={(e) =>
+                    startDrag(e, txt.id, 'resize-w', txt.x, txt.y, txt.width)
+                  }
+                  className="absolute -right-4 top-1/2 -translate-y-1/2 w-8 h-11 flex items-center justify-center cursor-ew-resize touch-none"
+                  title="Ridimensiona larghezza"
+                >
+                  <span className="w-2.5 h-7 rounded-full bg-blue-700 border-2 border-white shadow" />
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
