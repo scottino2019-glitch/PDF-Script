@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Move, Pencil, Trash2 } from 'lucide-react';
+import { Check, Move, Pencil, Trash2 } from 'lucide-react';
 import type { LoadedPDF } from '../lib/pdfEngine';
 import { drawStrokeOnCanvas, isPointNearStroke } from '../lib/stroke';
 import {
@@ -31,6 +31,8 @@ interface PDFPageCanvasProps {
   onDeleteAnnotation: (pageIndex: number, id: string) => void;
   onEraseStrokeIds: (pageIndex: number, ids: string[]) => void;
   onBecomeVisible?: (pageIndex: number) => void;
+  onTextCreated?: (pageIndex: number, id: string) => void;
+  onEditingTextChange?: (isEditing: boolean) => void;
 }
 
 export function PDFPageCanvas({
@@ -48,6 +50,8 @@ export function PDFPageCanvas({
   onDeleteAnnotation,
   onEraseStrokeIds,
   onBecomeVisible,
+  onTextCreated,
+  onEditingTextChange,
 }: PDFPageCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const pdfCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -220,12 +224,20 @@ export function PDFPageCanvas({
     }
   };
 
-  // Clear inline text editing when deselected or tool changes
+  // Clear inline text editing when deselected
   useEffect(() => {
     if (selectedId === null || !annotations.some((a) => a.id === selectedId)) {
       setEditingTextId(null);
     }
   }, [selectedId, annotations]);
+
+  // Report editing state upward so PDFEditor keeps text controls visible above the mobile keyboard
+  useEffect(() => {
+    onEditingTextChange?.(editingTextId !== null);
+    return () => {
+      if (editingTextId !== null) onEditingTextChange?.(false);
+    };
+  }, [editingTextId, onEditingTextChange]);
 
   // Keep active textarea height synced immediately when fontSize, width, or text changes
   useLayoutEffect(() => {
@@ -270,12 +282,17 @@ export function PDFPageCanvas({
 
     if (activeTool === 'text') {
       e.preventDefault();
+      // If a text box is already selected/editing, close editing instead of spawning extra boxes
+      if (selectedId !== null || editingTextId !== null) {
+        setEditingTextId(null);
+        return;
+      }
       const newText: TextAnnotation = {
         id: makeId('txt'),
         type: 'text',
-        x: Math.min(0.82, x),
+        x: Math.min(0.68, x),
         y: Math.min(0.92, y),
-        width: 0.34,
+        width: Math.min(0.42, 0.96 - Math.min(0.68, x)),
         text: '',
         color: inkSettings.textColor,
         fontSize: inkSettings.textSize,
@@ -287,6 +304,7 @@ export function PDFPageCanvas({
       onAddAnnotation(pageIndex, newText);
       onSelectAnnotation(newText.id, pageIndex);
       setEditingTextId(newText.id);
+      onTextCreated?.(pageIndex, newText.id);
       return;
     }
 
@@ -692,7 +710,27 @@ export function PDFPageCanvas({
                     <span>Sposta</span>
                   </div>
 
-                  {!isEditing && (
+                  {isEditing ? (
+                    <button
+                      type="button"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        e.preventDefault();
+                      }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (!txt.text.trim()) {
+                          onDeleteAnnotation(pageIndex, txt.id);
+                        }
+                        setEditingTextId(null);
+                      }}
+                      className="h-8 px-2.5 rounded-lg bg-blue-700 text-white hover:bg-blue-800 text-xs font-medium inline-flex items-center gap-1 shadow-md touch-none"
+                      aria-label="Fine modifica testo"
+                    >
+                      <Check className="w-3.5 h-3.5 shrink-0" />
+                      <span>Fatto</span>
+                    </button>
+                  ) : (
                     <button
                       type="button"
                       onPointerDown={(e) => {
@@ -775,13 +813,12 @@ export function PDFPageCanvas({
                       didDragMoveRef.current = false;
                       return;
                     }
-                    if (activeTool === 'text') {
-                      onSelectAnnotation(txt.id, pageIndex);
-                      setEditingTextId(txt.id);
-                    }
+                    // Single tap selects the text box cleanly without forcing the keyboard open;
+                    // use the explicit "Modifica" button (or double-click) to edit text.
+                    onSelectAnnotation(txt.id, pageIndex);
                   }}
                   onPointerDown={(e) => {
-                    if (activeTool === 'select' || (isSelected && activeTool !== 'text')) {
+                    if (activeTool === 'select' || isSelected) {
                       startDrag(e, txt.id, 'move', txt.x, txt.y, txt.width);
                     }
                   }}

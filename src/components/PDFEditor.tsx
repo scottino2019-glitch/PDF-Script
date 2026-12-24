@@ -107,6 +107,25 @@ export function PDFEditor({
 
   const [isExporting, setIsExporting] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [isEditingText, setIsEditingText] = useState(false);
+  const [keyboardOffset, setKeyboardOffset] = useState(0);
+
+  // Lift floating text controls right above the mobile virtual keyboard
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const update = () => {
+      const offset = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+      setKeyboardOffset(offset > 80 ? offset : 0);
+    };
+    update();
+    vv.addEventListener('resize', update);
+    vv.addEventListener('scroll', update);
+    return () => {
+      vv.removeEventListener('resize', update);
+      vv.removeEventListener('scroll', update);
+    };
+  }, []);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const pageRefs = useRef<Record<number, HTMLDivElement | null>>({});
@@ -493,11 +512,19 @@ export function PDFEditor({
   };
 
   const selectTool = (tool: ToolType) => {
-    if (tool === activeTool && (tool === 'pen' || tool === 'highlighter' || tool === 'text')) {
+    if (tool === 'text') {
+      // Deselect any currently selected box so the next tap cleanly places a new text box
+      setSelected(null);
+      setActiveTool('text');
+      setShowToolOptions(true);
+      showToast('Tocca un punto sul foglio per inserire il testo');
+      return;
+    }
+    if (tool === activeTool && (tool === 'pen' || tool === 'highlighter')) {
       setShowToolOptions((v) => !v);
     } else {
       setActiveTool(tool);
-      setShowToolOptions(tool === 'pen' || tool === 'highlighter' || tool === 'text');
+      setShowToolOptions(tool === 'pen' || tool === 'highlighter');
     }
   };
 
@@ -862,6 +889,12 @@ export function PDFEditor({
                     onDeleteAnnotation={handleDeleteAnnotation}
                     onEraseStrokeIds={handleEraseStrokeIds}
                     onBecomeVisible={setCurrentPage}
+                    onTextCreated={() => {
+                      // Switch right back to Sposta so tapping the page never spawns extra boxes
+                      setActiveTool('select');
+                      setShowToolOptions(false);
+                    }}
+                    onEditingTextChange={setIsEditingText}
                   />
                 </div>
               ))}
@@ -869,8 +902,11 @@ export function PDFEditor({
           )}
         </div>
 
-        {/* Floating Bottom Tool Dock + Contextual Style Popover */}
-        <div className="pointer-events-none fixed bottom-0 left-0 right-0 z-30 flex flex-col items-center px-2 pb-safe">
+        {/* Floating Bottom Tool Dock + Contextual Style Popover (lifted above mobile keyboard) */}
+        <div
+          style={{ bottom: keyboardOffset }}
+          className="pointer-events-none fixed left-0 right-0 z-30 flex flex-col items-center px-2 pb-safe transition-[bottom] duration-150"
+        >
           {showOptionsBar && (
             <div
               onMouseDown={(e) => {
@@ -1103,12 +1139,29 @@ export function PDFEditor({
                       );
                     })}
                   </div>
+                  {isEditingText && (
+                    <>
+                      <div className="h-5 w-px bg-slate-200 shrink-0" />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const active = document.activeElement as HTMLElement | null;
+                          active?.blur();
+                        }}
+                        className="px-2.5 h-7 rounded-md bg-blue-700 text-white text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0 hover:bg-blue-800"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        Fatto
+                      </button>
+                    </>
+                  )}
                 </>
               )}
             </div>
           )}
 
-          {/* Primary Tool Dock */}
+          {/* Primary Tool Dock (compactly hidden while virtual keyboard is open so text controls stay visible) */}
+          {keyboardOffset === 0 && (
           <div className="pointer-events-auto w-full sm:w-auto grid grid-cols-7 sm:flex sm:items-center gap-0.5 sm:gap-1 p-1 sm:p-1.5 rounded-2xl bg-white/95 backdrop-blur-md border border-slate-200 shadow-[0_8px_28px_rgba(15,23,42,0.14)]">
             {toolItems.map((item) => {
               const active = activeTool === item.id;
@@ -1151,6 +1204,7 @@ export function PDFEditor({
               </span>
             </button>
           </div>
+          )}
         </div>
       </div>
 
