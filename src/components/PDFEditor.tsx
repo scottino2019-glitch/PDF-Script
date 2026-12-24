@@ -546,34 +546,35 @@ export function PDFEditor({
       (activeTool === 'pen' || activeTool === 'highlighter' || activeTool === 'text'));
 
   return (
-    <div className="h-screen w-full flex flex-col bg-[#E8ECF2] text-slate-900 overflow-hidden">
+    <div className="h-screen supports-[height:100dvh]:h-dvh w-full flex flex-col bg-[#E8ECF2] text-slate-900 overflow-hidden">
       {/* Compact Editor Top Header */}
-      <header className="h-14 shrink-0 bg-white border-b border-slate-200 px-2 sm:px-4 flex items-center justify-between gap-2 z-30">
-        {/* Left: Back + Sidebar + Doc Name */}
-        <div className="flex items-center gap-1 sm:gap-2 min-w-0">
+      <header className="pt-safe min-h-[48px] md:min-h-[56px] shrink-0 bg-white border-b border-slate-200 px-2 sm:px-4 py-1.5 flex items-center justify-between gap-2 z-30">
+        {/* Left: Prominent Back Button + Sidebar + Doc Name */}
+        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 shrink-0">
           <button
             type="button"
             onClick={() => {
               const finalDoc: StoredDocument = {
                 ...docMeta,
-                annotations,
-                annotationCount: countAnnotations(annotations),
+                annotations: annotationsRef.current,
+                annotationCount: countAnnotations(annotationsRef.current),
                 updatedAt: Date.now(),
               };
-              onSaveDocumentState(finalDoc);
+              void onSaveDocumentState(finalDoc);
               onBackToLibrary();
             }}
-            className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg text-slate-700 hover:bg-slate-100 transition-colors shrink-0"
-            title="Torna ai documenti"
-            aria-label="Torna ai documenti"
+            className="h-9 px-2.5 sm:px-3 inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 hover:bg-slate-100 active:bg-slate-200 transition-colors shrink-0 text-xs sm:text-sm font-medium whitespace-nowrap"
+            title="Torna alla schermata principale"
+            aria-label="Torna alla schermata principale"
           >
-            <ArrowLeft className="w-4 h-4" />
+            <ArrowLeft className="w-4 h-4 shrink-0" />
+            <span>Indietro</span>
           </button>
 
           <button
             type="button"
             onClick={() => setShowThumbnails((v) => !v)}
-            className={`min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg transition-colors shrink-0 ${
+            className={`min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-lg transition-colors shrink-0 ${
               showThumbnails ? 'bg-slate-100 text-slate-900' : 'text-slate-600 hover:bg-slate-100'
             }`}
             title="Miniature pagine"
@@ -587,12 +588,12 @@ export function PDFEditor({
             value={docMeta.name}
             onChange={(e) => setDocMeta((prev) => ({ ...prev, name: e.target.value }))}
             aria-label="Nome documento"
-            className="hidden sm:block text-sm font-semibold text-slate-900 bg-transparent hover:bg-slate-50 focus:bg-white rounded-md px-2 py-1 truncate max-w-[180px] lg:max-w-[260px] border border-transparent focus:border-slate-300 outline-none"
+            className="hidden sm:block text-sm font-semibold text-slate-900 bg-transparent hover:bg-slate-50 focus:bg-white rounded-md px-2 py-1 truncate max-w-[160px] lg:max-w-[260px] border border-transparent focus:border-slate-300 outline-none"
           />
         </div>
 
-        {/* Center: Page Stepper + Zoom */}
-        <div className="flex items-center gap-1 sm:gap-3 shrink-0">
+        {/* Center (Desktop & Tablet): Page Stepper + Zoom */}
+        <div className="hidden md:flex items-center gap-3 shrink-0">
           <div className="flex items-center gap-0.5 text-xs font-mono tabular-nums text-slate-700">
             <button
               type="button"
@@ -617,11 +618,11 @@ export function PDFEditor({
             </button>
           </div>
 
-          <div className="flex items-center gap-0.5 border-l border-slate-200 pl-2 sm:pl-3 text-xs font-mono tabular-nums text-slate-700">
+          <div className="flex items-center gap-0.5 border-l border-slate-200 pl-3 text-xs font-mono tabular-nums text-slate-700">
             <button
               type="button"
               onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.15).toFixed(2))))}
-              className="min-h-[36px] min-w-[28px] sm:min-w-[32px] inline-flex items-center justify-center rounded-md hover:bg-slate-100"
+              className="min-h-[36px] min-w-[32px] inline-flex items-center justify-center rounded-md hover:bg-slate-100"
               aria-label="Riduci zoom"
             >
               <Minus className="w-3.5 h-3.5" />
@@ -629,7 +630,7 @@ export function PDFEditor({
             <button
               type="button"
               onClick={() => setZoom(1)}
-              className="min-w-[40px] sm:min-w-[46px] text-center hover:bg-slate-100 rounded-md py-1"
+              className="min-w-[46px] text-center hover:bg-slate-100 rounded-md py-1"
               title="Adatta alla larghezza"
             >
               {Math.round(zoom * 100)}%
@@ -637,7 +638,7 @@ export function PDFEditor({
             <button
               type="button"
               onClick={() => setZoom((z) => Math.min(2.6, Number((z + 0.15).toFixed(2))))}
-              className="min-h-[36px] min-w-[28px] sm:min-w-[32px] inline-flex items-center justify-center rounded-md hover:bg-slate-100"
+              className="min-h-[36px] min-w-[32px] inline-flex items-center justify-center rounded-md hover:bg-slate-100"
               aria-label="Aumenta zoom"
             >
               <Plus className="w-3.5 h-3.5" />
@@ -651,7 +652,7 @@ export function PDFEditor({
             type="button"
             onClick={handleUndo}
             disabled={historyPast.length === 0}
-            className="min-h-[38px] min-w-[36px] inline-flex items-center justify-center rounded-lg text-slate-700 hover:bg-slate-100 disabled:opacity-30 transition-colors"
+            className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-lg text-slate-700 hover:bg-slate-100 disabled:opacity-30 transition-colors"
             title="Annulla (Ctrl+Z)"
             aria-label="Annulla"
           >
@@ -720,6 +721,60 @@ export function PDFEditor({
           </button>
         </div>
       </header>
+
+      {/* Mobile-only compact Page Stepper + Zoom sub-bar */}
+      <div className="md:hidden h-9 shrink-0 bg-slate-50 border-b border-slate-200 px-3 flex items-center justify-between text-xs font-mono tabular-nums text-slate-700 z-20">
+        <div className="flex items-center gap-0.5">
+          <button
+            type="button"
+            onClick={() => goToPage(currentPage - 1)}
+            disabled={currentPage <= 0}
+            className="h-7 w-8 inline-flex items-center justify-center rounded-md hover:bg-slate-200/70 disabled:opacity-35"
+            aria-label="Pagina precedente"
+          >
+            <ChevronLeft className="w-4 h-4" />
+          </button>
+          <span className="px-1.5 whitespace-nowrap">
+            {currentPage + 1} / {totalPages}
+          </span>
+          <button
+            type="button"
+            onClick={() => goToPage(currentPage + 1)}
+            disabled={currentPage >= totalPages - 1}
+            className="h-7 w-8 inline-flex items-center justify-center rounded-md hover:bg-slate-200/70 disabled:opacity-35"
+            aria-label="Pagina successiva"
+          >
+            <ChevronRight className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="flex items-center gap-0.5">
+          <button
+            type="button"
+            onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.15).toFixed(2))))}
+            className="h-7 w-8 inline-flex items-center justify-center rounded-md hover:bg-slate-200/70"
+            aria-label="Riduci zoom"
+          >
+            <Minus className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setZoom(1)}
+            className="min-w-[44px] h-7 text-center hover:bg-slate-200/70 rounded-md"
+            title="Adatta alla larghezza"
+          >
+            {Math.round(zoom * 100)}%
+          </button>
+          <button
+            type="button"
+            onClick={() => setZoom((z) => Math.min(2.6, Number((z + 0.15).toFixed(2))))}
+            className="h-7 w-8 inline-flex items-center justify-center rounded-md hover:bg-slate-200/70"
+            aria-label="Aumenta zoom"
+          >
+            <Plus className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
 
       {/* Main Workspace */}
       <div className="relative flex-1 flex min-h-0 overflow-hidden">

@@ -46,7 +46,11 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Smooth safe-area bottom spacing on mobile PWAs */
+/* Smooth safe-area spacing on mobile PWAs */
+.pt-safe {
+  padding-top: env(safe-area-inset-top);
+}
+
 .pb-safe {
   padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
 }

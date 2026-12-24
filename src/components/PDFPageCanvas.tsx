@@ -64,6 +64,7 @@ export function PDFPageCanvas({
   const activeTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const liveStrokeRef = useRef<StrokeAnnotation | null>(null);
+  const activePointerIdRef = useRef<number | null>(null);
   const erasedDuringDragRef = useRef<Set<string>>(new Set());
   const isDrawingRef = useRef(false);
   const isErasingRef = useRef(false);
@@ -85,9 +86,12 @@ export function PDFPageCanvas({
     lastH: number;
   } | null>(null);
 
+  const strokeCleanupRef = useRef<(() => void) | null>(null);
+
   useEffect(() => {
     return () => {
       dragCleanupRef.current?.();
+      strokeCleanupRef.current?.();
     };
   }, []);
 
@@ -309,11 +313,38 @@ export function PDFPageCanvas({
     }
 
     if (activeTool === 'pen' || activeTool === 'highlighter') {
+      // Ignore secondary touches/palm while a stroke is already in progress
+      if (isDrawingRef.current && activePointerIdRef.current !== null && activePointerIdRef.current !== e.pointerId) {
+        return;
+      }
       e.preventDefault();
-      e.currentTarget.setPointerCapture(e.pointerId);
+      e.stopPropagation();
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // Some stylus/WebView drivers reject setPointerCapture; continue safely
+      }
+      activePointerIdRef.current = e.pointerId;
       isDrawingRef.current = true;
       onSelectAnnotation(null, pageIndex);
       setEditingTextId(null);
+
+      // Safety net so strokes always finalize even if pointer lifts outside the page without pointer capture
+      strokeCleanupRef.current?.();
+      const finishFromWindow = (ev: PointerEvent) => {
+        if (activePointerIdRef.current !== null && ev.pointerId !== activePointerIdRef.current && ev.pointerType !== 'pen') {
+          return;
+        }
+        finalizeActiveStroke();
+      };
+      const cleanup = () => {
+        window.removeEventListener('pointerup', finishFromWindow);
+        window.removeEventListener('pointercancel', finishFromWindow);
+        strokeCleanupRef.current = null;
+      };
+      strokeCleanupRef.current = cleanup;
+      window.addEventListener('pointerup', finishFromWindow);
+      window.addEventListener('pointercancel', finishFromWindow);
 
       const pressure = e.pointerType === 'pen' && e.pressure > 0 ? e.pressure : 0.5;
       const strokeWidthNorm =
@@ -337,11 +368,56 @@ export function PDFPageCanvas({
 
     if (activeTool === 'eraser') {
       e.preventDefault();
-      e.currentTarget.setPointerCapture(e.pointerId);
+      e.stopPropagation();
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+      activePointerIdRef.current = e.pointerId;
       isErasingRef.current = true;
       erasedDuringDragRef.current = new Set();
+      strokeCleanupRef.current?.();
+      const finishEraseFromWindow = (ev: PointerEvent) => {
+        if (activePointerIdRef.current !== null && ev.pointerId !== activePointerIdRef.current && ev.pointerType !== 'pen') {
+          return;
+        }
+        finalizeActiveErase();
+      };
+      const cleanup = () => {
+        window.removeEventListener('pointerup', finishEraseFromWindow);
+        window.removeEventListener('pointercancel', finishEraseFromWindow);
+        strokeCleanupRef.current = null;
+      };
+      strokeCleanupRef.current = cleanup;
+      window.addEventListener('pointerup', finishEraseFromWindow);
+      window.addEventListener('pointercancel', finishEraseFromWindow);
       tryEraseAt(x, y);
     }
+  };
+
+  const finalizeActiveStroke = () => {
+    strokeCleanupRef.current?.();
+    if (!isDrawingRef.current) return;
+    activePointerIdRef.current = null;
+    isDrawingRef.current = false;
+    const finished = liveStrokeRef.current;
+    liveStrokeRef.current = null;
+    paintLiveStroke(null);
+    if (finished && finished.points.length > 0) {
+      onAddAnnotation(pageIndex, {
+        ...finished,
+        points: [...finished.points],
+      });
+    }
+  };
+
+  const finalizeActiveErase = () => {
+    strokeCleanupRef.current?.();
+    if (!isErasingRef.current) return;
+    activePointerIdRef.current = null;
+    isErasingRef.current = false;
+    erasedDuringDragRef.current = new Set();
   };
 
   const tryEraseAt = (nx: number, ny: number) => {
@@ -384,9 +460,22 @@ export function PDFPageCanvas({
     }
 
     if (isDrawingRef.current && liveStrokeRef.current) {
+      if (activePointerIdRef.current !== null && e.pointerId !== activePointerIdRef.current) {
+        return;
+      }
       e.preventDefault();
-      const events = (e.nativeEvent as PointerEvent).getCoalescedEvents?.();
-      const list = events && events.length > 0 ? events : [e.nativeEvent];
+      const native = e.nativeEvent as PointerEvent;
+      let list: PointerEvent[] = [native];
+      try {
+        const coalesced = native.getCoalescedEvents?.();
+        if (coalesced && coalesced.length > 0) {
+          const valid = coalesced.filter((ev) => ev.clientX !== 0 || ev.clientY !== 0);
+          if (valid.length > 0) list = valid;
+        }
+      } catch {
+        list = [native];
+      }
+
       const nextPoints: StrokePoint[] = liveStrokeRef.current.points;
       const rect = containerRef.current!.getBoundingClientRect();
 
@@ -405,35 +494,48 @@ export function PDFPageCanvas({
     }
 
     if (isErasingRef.current) {
+      if (activePointerIdRef.current !== null && e.pointerId !== activePointerIdRef.current) {
+        return;
+      }
       e.preventDefault();
       const { x, y } = toNormalized(e.clientX, e.clientY);
       tryEraseAt(x, y);
     }
   };
 
-  const handleSurfacePointerUp = () => {
+  const handleSurfacePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (dragStateRef.current) {
       dragStateRef.current = null;
       return;
     }
 
     if (isDrawingRef.current) {
-      isDrawingRef.current = false;
-      const finished = liveStrokeRef.current;
-      liveStrokeRef.current = null;
-      paintLiveStroke(null);
-      if (finished && finished.points.length > 0) {
-        onAddAnnotation(pageIndex, {
-          ...finished,
-          points: [...finished.points],
-        });
+      if (activePointerIdRef.current !== null && e.pointerId !== activePointerIdRef.current && e.pointerType !== 'pen') {
+        return;
       }
+      try {
+        if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // ignore
+      }
+      finalizeActiveStroke();
       return;
     }
 
     if (isErasingRef.current) {
-      isErasingRef.current = false;
-      erasedDuringDragRef.current = new Set();
+      if (activePointerIdRef.current !== null && e.pointerId !== activePointerIdRef.current && e.pointerType !== 'pen') {
+        return;
+      }
+      try {
+        if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // ignore
+      }
+      finalizeActiveErase();
     }
   };
 
@@ -554,6 +656,23 @@ export function PDFPageCanvas({
   const shouldLockTouch =
     activeTool === 'pen' || activeTool === 'highlighter' || activeTool === 'eraser';
 
+  // Prevent iOS/Android stylus Scribble, magnifier, and scroll interception during drawing/erasing
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || !shouldLockTouch) return;
+    const blockTouch = (ev: TouchEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (target?.closest('[data-annotation-ui="true"]')) return;
+      if (ev.cancelable) ev.preventDefault();
+    };
+    el.addEventListener('touchstart', blockTouch, { passive: false });
+    el.addEventListener('touchmove', blockTouch, { passive: false });
+    return () => {
+      el.removeEventListener('touchstart', blockTouch);
+      el.removeEventListener('touchmove', blockTouch);
+    };
+  }, [shouldLockTouch]);
+
   return (
     <div
       ref={containerRef}
@@ -562,9 +681,15 @@ export function PDFPageCanvas({
       onPointerMove={handleSurfacePointerMove}
       onPointerUp={handleSurfacePointerUp}
       onPointerCancel={handleSurfacePointerUp}
-      style={{ width: displayWidth, height: displayHeight }}
+      style={{
+        width: displayWidth,
+        height: displayHeight,
+        touchAction: shouldLockTouch || isDraggingBox ? 'none' : 'auto',
+        WebkitTouchCallout: shouldLockTouch ? 'none' : 'default',
+        WebkitUserSelect: shouldLockTouch ? 'none' : 'auto',
+      }}
       className={`relative mx-auto bg-white shadow-[0_2px_18px_rgba(15,23,42,0.09)] ring-1 ring-slate-200/80 select-none ${cursorClass} ${
-        (shouldLockTouch && !inkSettings.stylusOnly) || isDraggingBox ? 'touch-none' : ''
+        shouldLockTouch || isDraggingBox ? 'touch-none' : ''
       }`}
     >
       {/* Underlying PDF page canvas */}
