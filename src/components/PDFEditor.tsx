@@ -1058,15 +1058,16 @@ export function PDFEditor({
           )}
 
           {/* Primary Tool Dock */}
-          <div className="pointer-events-auto flex items-center gap-1 p-1.5 rounded-2xl bg-white/95 backdrop-blur-md border border-slate-200 shadow-[0_8px_28px_rgba(15,23,42,0.14)] max-w-full overflow-x-auto">
+          <div className="pointer-events-auto w-full sm:w-auto grid grid-cols-7 sm:flex sm:items-center gap-0.5 sm:gap-1 p-1 sm:p-1.5 rounded-2xl bg-white/95 backdrop-blur-md border border-slate-200 shadow-[0_8px_28px_rgba(15,23,42,0.14)]">
             {toolItems.map((item) => {
               const active = activeTool === item.id;
+              const mobileLabel = item.id === 'highlighter' ? 'Evid.' : item.label;
               return (
                 <button
                   key={item.id}
                   type="button"
                   onClick={() => selectTool(item.id)}
-                  className={`min-h-[44px] px-3 sm:px-3.5 rounded-xl flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-2 transition-colors whitespace-nowrap shrink-0 ${
+                  className={`min-h-[48px] sm:min-h-[44px] px-0.5 sm:px-3.5 rounded-xl flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-2 transition-colors whitespace-nowrap min-w-0 ${
                     active
                       ? 'bg-blue-700 text-white shadow-xs'
                       : 'text-slate-700 hover:bg-slate-100'
@@ -1075,21 +1076,28 @@ export function PDFEditor({
                   title={item.label}
                 >
                   {item.icon}
-                  <span className="text-[10px] sm:text-xs font-medium">{item.label}</span>
+                  <span className="sm:hidden text-[10px] font-medium leading-none tracking-tight">
+                    {mobileLabel}
+                  </span>
+                  <span className="hidden sm:inline text-xs font-medium">
+                    {item.label}
+                  </span>
                 </button>
               );
             })}
 
-            <div className="h-6 w-px bg-slate-200 mx-0.5 shrink-0" />
+            <div className="hidden sm:block h-6 w-px bg-slate-200 mx-0.5 shrink-0" />
 
             <button
               type="button"
               onClick={() => setShowSignatureModal(true)}
-              className="min-h-[44px] px-3 sm:px-3.5 rounded-xl flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-2 text-slate-700 hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0"
+              className="min-h-[48px] sm:min-h-[44px] px-0.5 sm:px-3.5 rounded-xl flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-2 text-slate-700 hover:bg-slate-100 transition-colors whitespace-nowrap min-w-0"
               title="Inserisci firma"
             >
-              <Feather className="w-4 h-4" />
-              <span className="text-[10px] sm:text-xs font-medium">Firma</span>
+              <Feather className="w-4 h-4 shrink-0" />
+              <span className="text-[10px] sm:text-xs font-medium leading-none tracking-tight sm:tracking-normal">
+                Firma
+              </span>
             </button>
           </div>
         </div>
