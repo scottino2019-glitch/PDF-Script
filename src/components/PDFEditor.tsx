@@ -81,6 +81,12 @@ export function PDFEditor({
   const [annotations, setAnnotations] = useState<PageAnnotations>(initialDoc.annotations ?? {});
   const [historyPast, setHistoryPast] = useState<PageAnnotations[]>([]);
   const [historyFuture, setHistoryFuture] = useState<PageAnnotations[]>([]);
+  const annotationsRef = useRef<PageAnnotations>(annotations);
+  const historyPastRef = useRef<PageAnnotations[]>(historyPast);
+  const historyFutureRef = useRef<PageAnnotations[]>(historyFuture);
+  annotationsRef.current = annotations;
+  historyPastRef.current = historyPast;
+  historyFutureRef.current = historyFuture;
 
   const [activeTool, setActiveTool] = useState<ToolType>('pan');
   const [showToolOptions, setShowToolOptions] = useState(false);
@@ -227,40 +233,52 @@ export function PDFEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [annotations, docMeta.name, docMeta.pdfBytes, docMeta.pageCount]);
 
-  // Commit helper for undo/redo
+  // Pure ref-backed commit helper for reliable undo/redo and rapid button clicks
   const commitAnnotations = useCallback(
     (updater: (prev: PageAnnotations) => PageAnnotations) => {
-      setAnnotations((prev) => {
-        const next = updater(prev);
-        setHistoryPast((h) => [...h.slice(-39), prev]);
-        setHistoryFuture([]);
-        return next;
-      });
+      const prev = annotationsRef.current;
+      const next = updater(prev);
+      if (next === prev) return;
+      const nextPast = [...historyPastRef.current.slice(-39), prev];
+      annotationsRef.current = next;
+      historyPastRef.current = nextPast;
+      historyFutureRef.current = [];
+      setAnnotations(next);
+      setHistoryPast(nextPast);
+      setHistoryFuture([]);
     },
     [],
   );
 
   const handleUndo = useCallback(() => {
-    setHistoryPast((past) => {
-      if (past.length === 0) return past;
-      const previous = past[past.length - 1];
-      setHistoryFuture((fut) => [annotations, ...fut.slice(0, 39)]);
-      setAnnotations(previous);
-      setSelected(null);
-      return past.slice(0, -1);
-    });
-  }, [annotations]);
+    const past = historyPastRef.current;
+    if (past.length === 0) return;
+    const previous = past[past.length - 1];
+    const nextPast = past.slice(0, -1);
+    const nextFuture = [annotationsRef.current, ...historyFutureRef.current.slice(0, 39)];
+    annotationsRef.current = previous;
+    historyPastRef.current = nextPast;
+    historyFutureRef.current = nextFuture;
+    setAnnotations(previous);
+    setHistoryPast(nextPast);
+    setHistoryFuture(nextFuture);
+    setSelected(null);
+  }, []);
 
   const handleRedo = useCallback(() => {
-    setHistoryFuture((fut) => {
-      if (fut.length === 0) return fut;
-      const next = fut[0];
-      setHistoryPast((past) => [...past.slice(-39), annotations]);
-      setAnnotations(next);
-      setSelected(null);
-      return fut.slice(1);
-    });
-  }, [annotations]);
+    const fut = historyFutureRef.current;
+    if (fut.length === 0) return;
+    const next = fut[0];
+    const nextFuture = fut.slice(1);
+    const nextPast = [...historyPastRef.current.slice(-39), annotationsRef.current];
+    annotationsRef.current = next;
+    historyPastRef.current = nextPast;
+    historyFutureRef.current = nextFuture;
+    setAnnotations(next);
+    setHistoryPast(nextPast);
+    setHistoryFuture(nextFuture);
+    setSelected(null);
+  }, []);
 
   const handleAddAnnotation = useCallback(
     (pageIndex: number, ann: Annotation) => {
@@ -277,15 +295,24 @@ export function PDFEditor({
       const updater = (prev: PageAnnotations): PageAnnotations => {
         const list = prev[pageIndex];
         if (!list) return prev;
+        let changed = false;
+        const nextList = list.map((a) => {
+          if (a.id !== id) return a;
+          changed = true;
+          return { ...a, ...patch } as Annotation;
+        });
+        if (!changed) return prev;
         return {
           ...prev,
-          [pageIndex]: list.map((a) => (a.id === id ? ({ ...a, ...patch } as Annotation) : a)),
+          [pageIndex]: nextList,
         };
       };
       if (recordHistory) {
         commitAnnotations(updater);
       } else {
-        setAnnotations(updater);
+        const next = updater(annotationsRef.current);
+        annotationsRef.current = next;
+        setAnnotations(next);
       }
     },
     [commitAnnotations],
@@ -438,10 +465,31 @@ export function PDFEditor({
     value: TextAnnotation[K],
     inkKey: keyof InkSettings,
   ) => {
-    onUpdateInkSettings({ ...inkSettings, [inkKey]: value });
-    if (selectedTextAnn && selected) {
-      handleUpdateAnnotation(selected.pageIndex, selectedTextAnn.id, { [key]: value }, true);
+    // When an existing text box is selected, update only that box so both
+    // the visible size and stored value stay strictly locked together.
+    if (selected) {
+      const list = annotationsRef.current[selected.pageIndex] ?? [];
+      const target = list.find((a) => a.id === selected.id && a.type === 'text');
+      if (target) {
+        handleUpdateAnnotation(selected.pageIndex, target.id, { [key]: value }, true);
+        return;
+      }
     }
+    onUpdateInkSettings({ ...inkSettings, [inkKey]: value });
+  };
+
+  const adjustTextFontSize = (delta: number) => {
+    if (selected) {
+      const list = annotationsRef.current[selected.pageIndex] ?? [];
+      const target = list.find((a) => a.id === selected.id && a.type === 'text');
+      if (target && target.type === 'text') {
+        const nextSize = Math.max(8, Math.min(48, target.fontSize + delta));
+        handleUpdateAnnotation(selected.pageIndex, target.id, { fontSize: nextSize }, true);
+        return;
+      }
+    }
+    const nextSize = Math.max(8, Math.min(48, inkSettings.textSize + delta));
+    onUpdateInkSettings({ ...inkSettings, textSize: nextSize });
   };
 
   const selectTool = (tool: ToolType) => {
@@ -466,8 +514,9 @@ export function PDFEditor({
   ];
 
   const showOptionsBar =
-    showToolOptions &&
-    (activeTool === 'pen' || activeTool === 'highlighter' || activeTool === 'text' || !!selectedTextAnn);
+    !!selectedTextAnn ||
+    (showToolOptions &&
+      (activeTool === 'pen' || activeTool === 'highlighter' || activeTool === 'text'));
 
   return (
     <div className="h-screen w-full flex flex-col bg-[#E8ECF2] text-slate-900 overflow-hidden">
@@ -823,7 +872,15 @@ export function PDFEditor({
         {/* Floating Bottom Tool Dock + Contextual Style Popover */}
         <div className="pointer-events-none fixed bottom-0 left-0 right-0 z-30 flex flex-col items-center px-2 pb-safe">
           {showOptionsBar && (
-            <div className="pointer-events-auto mb-2 max-w-full overflow-x-auto rounded-xl bg-white/95 backdrop-blur-md border border-slate-200 shadow-lg px-3 py-2 flex items-center gap-3">
+            <div
+              onMouseDown={(e) => {
+                // Keep focus on the active textarea when adjusting font size/style buttons
+                if ((e.target as HTMLElement).tagName !== 'INPUT') {
+                  e.preventDefault();
+                }
+              }}
+              className="pointer-events-auto mb-2 max-w-full overflow-x-auto rounded-xl bg-white/95 backdrop-blur-md border border-slate-200 shadow-lg px-3 py-2 flex items-center gap-3"
+            >
               {/* Pen options */}
               {activeTool === 'pen' && !selectedTextAnn && (
                 <>
@@ -959,10 +1016,7 @@ export function PDFEditor({
                   <div className="flex items-center gap-1 shrink-0 font-mono tabular-nums text-xs">
                     <button
                       type="button"
-                      onClick={() => {
-                        const cur = selectedTextAnn?.fontSize ?? inkSettings.textSize;
-                        applyTextSetting('fontSize', Math.max(8, cur - 2), 'textSize');
-                      }}
+                      onClick={() => adjustTextFontSize(-2)}
                       className="w-7 h-7 rounded-md hover:bg-slate-100 inline-flex items-center justify-center"
                       aria-label="Riduci carattere"
                     >
@@ -973,10 +1027,7 @@ export function PDFEditor({
                     </span>
                     <button
                       type="button"
-                      onClick={() => {
-                        const cur = selectedTextAnn?.fontSize ?? inkSettings.textSize;
-                        applyTextSetting('fontSize', Math.min(42, cur + 2), 'textSize');
-                      }}
+                      onClick={() => adjustTextFontSize(2)}
                       className="w-7 h-7 rounded-md hover:bg-slate-100 inline-flex items-center justify-center"
                       aria-label="Ingrandisci carattere"
                     >

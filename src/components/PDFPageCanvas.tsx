@@ -57,6 +57,7 @@ export function PDFPageCanvas({
 
   const [aspectRatio, setAspectRatio] = useState(A4_WIDTH_PT / 841.89);
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
+  const activeTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const liveStrokeRef = useRef<StrokeAnnotation | null>(null);
   const erasedDuringDragRef = useRef<Set<string>>(new Set());
@@ -225,6 +226,14 @@ export function PDFPageCanvas({
       setEditingTextId(null);
     }
   }, [selectedId, annotations]);
+
+  // Keep active textarea height synced immediately when fontSize, width, or text changes
+  useLayoutEffect(() => {
+    const el = activeTextareaRef.current;
+    if (!el || !editingTextId) return;
+    el.style.height = 'auto';
+    el.style.height = `${el.scrollHeight}px`;
+  }, [editingTextId, annotations, displayWidth]);
 
   const toNormalized = (clientX: number, clientY: number) => {
     const rect = containerRef.current!.getBoundingClientRect();
@@ -722,6 +731,7 @@ export function PDFPageCanvas({
 
               {isEditing ? (
                 <textarea
+                  ref={activeTextareaRef}
                   autoFocus
                   value={txt.text}
                   placeholder="Scrivi qui..."
@@ -741,15 +751,16 @@ export function PDFPageCanvas({
                       e.currentTarget.blur();
                     }
                   }}
-                  rows={Math.max(1, txt.text.split('\n').length)}
+                  rows={1}
                   style={{
                     fontFamily: FONT_FAMILY_CSS[txt.fontFamily],
-                    fontSize: `${fontSizePx}px`,
+                    fontSize: `${fontSizePx.toFixed(2)}px`,
                     lineHeight: 1.32,
-                    padding: `${padY}px ${padX}px`,
+                    padding: `${padY.toFixed(2)}px ${padX.toFixed(2)}px`,
                     color: txt.color,
                     fontWeight: txt.bold ? 700 : 400,
                     fontStyle: txt.italic ? 'italic' : 'normal',
+                    WebkitTextSizeAdjust: '100%',
                   }}
                   className="block w-full bg-transparent resize-none outline-none overflow-hidden placeholder:text-slate-400"
                 />
@@ -776,12 +787,13 @@ export function PDFPageCanvas({
                   }}
                   style={{
                     fontFamily: FONT_FAMILY_CSS[txt.fontFamily],
-                    fontSize: `${fontSizePx}px`,
+                    fontSize: `${fontSizePx.toFixed(2)}px`,
                     lineHeight: 1.32,
-                    padding: `${padY}px ${padX}px`,
+                    padding: `${padY.toFixed(2)}px ${padX.toFixed(2)}px`,
                     color: txt.color,
                     fontWeight: txt.bold ? 700 : 400,
                     fontStyle: txt.italic ? 'italic' : 'normal',
+                    WebkitTextSizeAdjust: '100%',
                   }}
                   className={`whitespace-pre-wrap break-words min-h-[1.4em] ${
                     activeTool === 'select' || isSelected
